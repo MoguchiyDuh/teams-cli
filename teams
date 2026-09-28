@@ -27,6 +27,7 @@ TENANT = "6803bd81-0152-4226-8452-fa21ab46b15f"
 LOGIN_CLIENT = "d3590ed6-52b3-4102-aeff-aad2292ab01c"
 ALT_CLIENT = "1fec8e78-bce4-4aaf-ab1b-5451cc387264"
 BRK_CLIENT = "5e3ce6c0-2b1f-4285-8d4b-75ee78787346"
+HAR_CLIENT = "08e18876-6177-487e-b8b5-cf950c1e598c"
 
 SCOPE_GRAPH = "https://graph.microsoft.com/.default offline_access"
 SCOPE_IC3 = "https://ic3.teams.office.com/.default offline_access"
@@ -117,7 +118,7 @@ def mint(a: dict, scope: str) -> dict:
     if not a.get("rt"):
         die("no refresh token — run: teams auth login")
     client = a.get("rt_client", LOGIN_CLIENT)
-    brokered = client == "08e18876-6177-487e-b8b5-cf950c1e598c"
+    brokered = client == HAR_CLIENT
     chatsvc_like = "ic3.teams.office.com" in scope or "8f348934" in scope
     order = [ALT_CLIENT, client] if chatsvc_like else [client, ALT_CLIENT]
     j = None
@@ -276,7 +277,7 @@ def cmd_auth_password(args) -> None:
     if "access_token" not in j:
         err = j.get("error")
         desc = str(j.get("error_description"))[:200]
-        if err == "invalid_grant" and "50076" in desc or "50074" in desc or "MFA" in desc.upper():
+        if err == "invalid_grant" and ("50076" in desc or "50074" in desc or "MFA" in desc.upper()):
             die("tenant requires MFA — password-only login impossible, use: teams auth login")
         die(f"{err}: {desc}")
     if not j.get("refresh_token"):
@@ -334,7 +335,7 @@ def cmd_auth_import(args) -> None:
             mm = re.search(r"refresh_token=([\w.~-]+)", body)
             if mm:
                 a["rt"] = mm.group(1)
-                a["rt_client"] = "08e18876-6177-487e-b8b5-cf950c1e598c"
+                a["rt_client"] = HAR_CLIENT
         for h in r.get("headers", []):
             v = h["value"]
             if h["name"] == "x-ms-object-id" and v and not a.get("oid"):
@@ -432,6 +433,8 @@ def cmd_files(a: dict, args) -> None:
     t = resolve_team(a, args.team)
     sid = graph(a, f"/groups/{t['id']}/sites/root")["id"]
     drives = graph(a, f"/sites/{sid}/drives")["value"]
+    if not drives:
+        die("no document drives for this team")
     if args.get:
         drv = next((d for d in drives if d["name"] == args.drive), drives[0])
         meta = graph(a, f"/sites/{sid}/drives/{drv['id']}/root:/{urllib.parse.quote(args.get)}")
@@ -485,7 +488,8 @@ def cmd_assignments(a: dict, args) -> None:
 
 def cmd_calendar(a: dict, args) -> None:
     now = datetime.now(timezone.utc)
-    fmt = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+    def fmt(d: datetime) -> str:
+        return d.strftime("%Y-%m-%dT%H:%M:%SZ")
     q = (f"/me/calendarview?startDateTime={fmt(now - timedelta(days=args.past))}"
          f"&endDateTime={fmt(now + timedelta(days=args.days))}"
          f"&$top={args.limit}&$orderby=start/dateTime")
