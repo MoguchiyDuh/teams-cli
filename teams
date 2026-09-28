@@ -32,6 +32,7 @@ HAR_CLIENT = "08e18876-6177-487e-b8b5-cf950c1e598c"
 SCOPE_GRAPH = "https://graph.microsoft.com/.default offline_access"
 SCOPE_IC3 = "https://ic3.teams.office.com/.default offline_access"
 SCOPE_EDU = "8f348934-64be-4bb2-bc16-c54c96789f43/.default offline_access"
+SCOPE_OUTLOOK = "https://outlook.office.com/.default offline_access"
 LOGIN_SCOPE = f"{SCOPE_GRAPH} openid profile"
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
@@ -151,6 +152,12 @@ def graph(a: dict, path: str) -> dict:
     return get_json(f"{GRAPH_BASE}{path}", {"Authorization": f"Bearer {t}"})
 
 
+def outlook(a: dict, path: str) -> dict:
+    t = token(a, "outlook", SCOPE_OUTLOOK)
+    return get_json(f"https://outlook.office.com/api/v2.0{path}",
+                    {"Authorization": f"Bearer {t}", "Accept": "application/json"})
+
+
 def chatsvc(a: dict, url: str) -> dict:
     t = token(a, "ic3", SCOPE_IC3)
     x = a.get("xms", {})
@@ -256,6 +263,7 @@ def cmd_auth_login(args) -> None:
     store_login(a, tok)
     token(a, "ic3", SCOPE_IC3)
     token(a, "edu", SCOPE_EDU)
+    token(a, "outlook", SCOPE_OUTLOOK)
     print(f"auth complete — {a.get('user', '')}")
 
 
@@ -285,6 +293,7 @@ def cmd_auth_password(args) -> None:
     store_login(a, j)
     token(a, "ic3", SCOPE_IC3)
     token(a, "edu", SCOPE_EDU)
+    token(a, "outlook", SCOPE_OUTLOOK)
     print(f"auth complete — {a.get('user', '')}")
 
 
@@ -486,6 +495,26 @@ def cmd_assignments(a: dict, args) -> None:
         print(f"{due}  {mark}[{x.get('status', '?'):8}]  {x.get('displayName', '')[:60]}{cls}")
 
 
+def cmd_mail(a: dict, args) -> None:
+    folder = args.folder or "inbox"
+    qs = {"$top": str(args.limit)}
+    if args.unread:
+        qs["$filter"] = "IsRead eq false"
+    q = urllib.parse.urlencode(qs)
+    rows = outlook(a, f"/me/mailfolders/{folder}/messages?{q}").get("value", [])
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    if not rows:
+        print(f"({folder}: no messages)")
+        return
+    for x in rows:
+        frm = ((x.get("From") or {}).get("EmailAddress") or {}).get("Name", "?")
+        mark = " " if x.get("IsRead") else "*"
+        ts = str(x.get("ReceivedDateTime", ""))[:16].replace("T", " ")
+        print(f"{mark} {ts}  {frm[:24]:24}  {str(x.get('Subject', ''))[:58]}")
+
+
 def cmd_calendar(a: dict, args) -> None:
     now = datetime.now(timezone.utc)
     def fmt(d: datetime) -> str:
@@ -552,6 +581,12 @@ def main() -> None:
     sp.add_argument("--limit", type=int, default=15)
     sp.add_argument("--classes", action="store_true")
     add_common(sp, cmd_assignments)
+
+    sp = sub.add_parser("mail", help="list mailbox messages")
+    sp.add_argument("--folder", default="inbox")
+    sp.add_argument("--limit", type=int, default=15)
+    sp.add_argument("--unread", action="store_true")
+    add_common(sp, cmd_mail)
 
     sp = sub.add_parser("calendar", help="calendar events")
     sp.add_argument("--days", type=int, default=7)
