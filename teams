@@ -386,6 +386,8 @@ def cmd_channels(a: dict, args) -> None:
 
 
 def strip_html(s: str) -> str:
+    s = re.sub(r"(?is)<(style|script)[^>]*>.*?</\1>", " ", s)
+    s = re.sub(r"(?is)<!--.*?-->", " ", s)
     s = re.sub(r"<br\s*/?>", "\n", s)
     s = re.sub(r"</p>\s*", "\n", s)
     s = re.sub(r"<[^>]+>", "", s)
@@ -495,8 +497,35 @@ def cmd_assignments(a: dict, args) -> None:
         print(f"{due}  {mark}[{x.get('status', '?'):8}]  {x.get('displayName', '')[:60]}{cls}")
 
 
+def resolve_folder(a: dict, sel: str) -> str:
+    if not sel or sel.lower() == "inbox":
+        return "inbox"
+    rows = outlook(a, "/me/mailfolders").get("value", [])
+    exact = [f for f in rows if sel.lower() == f.get("Id", "").lower()]
+    part = [f for f in rows if fold(sel) in fold(f.get("DisplayName", ""))]
+    hits = exact or part
+    if not hits:
+        known = ", ".join(sorted(f.get("DisplayName", "?") for f in rows))
+        die(f"folder not found: {sel} — known: {known}")
+    if len(hits) > 1 and not exact:
+        for f in hits:
+            print(f"amb: {f['Id'][:24]}  {f.get('DisplayName', '')}", file=sys.stderr)
+        die("matches multiple folders, be specific")
+    return hits[0]["Id"]
+
+
+def cmd_folders(a: dict, args) -> None:
+    rows = outlook(a, "/me/mailfolders").get("value", [])
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    for f in sorted(rows, key=lambda x: x.get("DisplayName", "").lower()):
+        print(f"{f.get('DisplayName', '?'):24} {f.get('UnreadItemCount', 0):>5} unread"
+              f" {f.get('TotalItemCount', 0):>6} total  {f['Id'][:16]}")
+
+
 def cmd_mail(a: dict, args) -> None:
-    folder = args.folder or "inbox"
+    folder = resolve_folder(a, args.folder)
     qs = {"$top": str(args.limit)}
     if args.unread:
         qs["$filter"] = "IsRead eq false"
@@ -513,6 +542,46 @@ def cmd_mail(a: dict, args) -> None:
         mark = " " if x.get("IsRead") else "*"
         ts = str(x.get("ReceivedDateTime", ""))[:16].replace("T", " ")
         print(f"{mark} {ts}  {frm[:24]:24}  {str(x.get('Subject', ''))[:58]}")
+
+
+def cmd_send(a: dict, args) -> None:
+    text = args.body if args.body is not None else sys.stdin.read()
+    if not text.strip():
+        die("empty body — use --body or pipe stdin")
+    payload = {
+        "Message": {
+            "Subject": args.subject,
+            "Body": {"ContentType": "Text", "Content": text},
+            "ToRecipients": [{"EmailAddress": {"Address": args.to}}],
+        },
+        "SaveToSentItems": "true",
+    }
+    st, _ = http("https://outlook.office.com/api/v2.0/me/sendmail",
+                 {"Authorization": f"Bearer {token(a, 'outlook', SCOPE_OUTLOOK)}",
+                  "Accept": "application/json", "Content-Type": "application/json"},
+                 json.dumps(payload).encode(), "POST")
+    if st != 202:
+        die(f"send failed: {st}")
+    print(f"sent to {args.to}")
+
+
+def cmd_read(a: dict, args) -> None:
+    folder = resolve_folder(a, args.folder)
+    qs = urllib.parse.urlencode({
+        "$top": str(args.index),
+        "$select": "Subject,From,ReceivedDateTime,IsRead,Body",
+    })
+    rows = outlook(a, f"/me/mailfolders/{folder}/messages?{qs}").get("value", [])
+    if args.index < 1 or len(rows) < args.index:
+        die(f"no message #{args.index} in {args.folder or 'inbox'}")
+    x = rows[args.index - 1]
+    frm = (x.get("From") or {}).get("EmailAddress") or {}
+    ts = str(x.get("ReceivedDateTime", ""))[:16].replace("T", " ")
+    print(f"From: {frm.get('Name', '?')} <{frm.get('Address', '?')}>")
+    print(f"Date: {ts}")
+    print(f"Subject: {x.get('Subject', '')}")
+    print()
+    print(strip_html(str((x.get("Body") or {}).get("Content", ""))))
 
 
 def cmd_calendar(a: dict, args) -> None:
@@ -587,6 +656,20 @@ def main() -> None:
     sp.add_argument("--limit", type=int, default=15)
     sp.add_argument("--unread", action="store_true")
     add_common(sp, cmd_mail)
+
+    sp = sub.add_parser("folders", help="list mailbox folders")
+    add_common(sp, cmd_folders)
+
+    sp = sub.add_parser("read", help="read a message by list position")
+    sp.add_argument("index", nargs="?", type=int, default=1)
+    sp.add_argument("--folder", default="inbox")
+    add_common(sp, cmd_read)
+
+    sp = sub.add_parser("send", help="send an email (body from --body or stdin)")
+    sp.add_argument("to")
+    sp.add_argument("-s", "--subject", default="(no subject)")
+    sp.add_argument("--body", default=None)
+    add_common(sp, cmd_send)
 
     sp = sub.add_parser("calendar", help="calendar events")
     sp.add_argument("--days", type=int, default=7)
