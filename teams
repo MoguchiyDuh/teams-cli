@@ -195,9 +195,8 @@ def store_login(a: dict, tok: dict) -> None:
         "token": tok["access_token"], "exp": claims.get("exp", 0), "scope": SCOPE_GRAPH,
     }
     save_auth(a)
-    me = get_json(f"{GRAPH_BASE}/me", {"Authorization": f"Bearer {tok['access_token']}"})
-    a["oid"] = me["id"]
-    a["user"] = me.get("userPrincipalName", "")
+    a["oid"] = claims.get("oid", "")
+    a["user"] = claims.get("upn") or claims.get("unique_name") or claims.get("preferred_username", "")
     a.setdefault("xms", {})["session_id"] = str(uuid.uuid4())
     save_auth(a)
 
