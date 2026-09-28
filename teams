@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+import argparse
+import base64
+import json
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local/share/teams-cli"
+AUTH_FILE = STATE_DIR / "auth.json"
+TENANT = "6803bd81-0152-4226-8452-fa21ab46b15f"
+MINT_CLIENT = "08e18876-6177-487e-b8b5-cf950c1e598c"
+BRK_CLIENT = "5e3ce6c0-2b1f-4285-8d4b-75ee78787346"
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:156.0) Gecko/20100101 Firefox/156.0"
+TEAMS_BASE = "https://teams.cloud.microsoft"
+GRAPH_BASE = "https://graph.microsoft.com/v1.0"
+CTX = ssl.create_default_context()
+
+
+def load_auth() -> dict:
+    if not AUTH_FILE.exists():
+        die("no auth state — run: teams auth import <har>")
+    return json.loads(AUTH_FILE.read_text())
+
+
+def save_auth(a: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    AUTH_FILE.write_text(json.dumps(a, indent=1))
+
+
+def die(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def jwt_claims(token: str) -> dict:
+    p = token.split(".")[1]
+    p += "=" * (-len(p) % 4)
+    return json.loads(base64.urlsafe_b64decode(p))
+
+
+def http(url: str, headers: dict | None = None, data=None, method: str = "GET") -> tuple[int, bytes]:
+    h = {"User-Agent": UA}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h, data=data, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=90, context=CTX) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def get_json(url: str, headers: dict | None = None) -> dict:
+    st, body = http(url, headers)
+    try:
+        j = json.loads(body)
+    except json.JSONDecodeError:
+        die(f"non-json response {st} from {url[:80]}")
+    if st >= 400:
+        err = j.get("error", {})
+        die(f"{st} {err.get('code', '')}: {str(err.get('message', j))[:200]}")
+    return j
+
+
+def mint(a: dict, scope: str) -> dict:
+    rt = a.get("rt")
+    if not rt:
+        die("no refresh token — export a fresh HAR from devtools and run: teams auth import <har>")
+    body = urllib.parse.urlencode({
+        "client_id": MINT_CLIENT,
+        "redirect_uri": "brk-multihub://singimail.sharepoint.com",
+        "grant_type": "refresh_token",
+        "scope": scope,
+        "refresh_token": rt,
+        "client_info": "1",
+        "brk_client_id": BRK_CLIENT,
+        "x-client-SKU": "msal.js.browser",
+        "x-client-VER": "5.6.3",
+    }).encode()
+    url = (f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
+           f"?client_id={MINT_CLIENT}&brk_client_id={BRK_CLIENT}"
+           f"&brk_redirect_uri=https%3A%2F%2Fteams.cloud.microsoft%2Fv2%2Fauthv2")
+    st, resp = http(url, {
+        "Origin": "https://teams.cloud.microsoft",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }, body, "POST")
+    j = json.loads(resp)
+    if "access_token" not in j:
+        die(f"mint failed: {j.get('error')}: {str(j.get('error_description'))[:200]}")
+    if j.get("refresh_token"):
+        a["rt"] = j["refresh_token"]
+    claims = jwt_claims(j["access_token"])
+    return {"token": j["access_token"], "exp": claims.get("exp", 0), "scope": scope}
+
+
+def token(a: dict, name: str, scope: str) -> str:
+    cached = a.get("tokens", {}).get(name)
+    if cached and cached.get("exp", 0) > time.time() + 60 and cached.get("scope") == scope:
+        return cached["token"]
+    fresh = mint(a, scope)
+    a.setdefault("tokens", {})[name] = fresh
+    save_auth(a)
+    return fresh["token"]
+
+
+def graph(a: dict, path: str) -> dict:
+    t = token(a, "graph", "https://graph.microsoft.com/.default offline_access")
+    return get_json(f"{GRAPH_BASE}{path}", {"Authorization": f"Bearer {t}"})
+
+
+def chatsvc(a: dict, url: str) -> dict:
+    t = token(a, "ic3", "https://ic3.teams.office.com/.default offline_access")
+    headers = {
+        "Authorization": f"Bearer {t}",
+        "Accept": "application/json",
+        "x-ms-client-type": "cdlworker",
+        "x-ms-client-version": "1415/26081319321",
+        "x-ms-user-type": "real-user",
+        "Referer": "https://teams.cloud.microsoft/v2/worker/precompiled-web-worker",
+    }
+    return get_json(url, headers)
+
+
+def fold(s: str) -> str:
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", s.lower()) if not unicodedata.combining(c))
+
+
+def resolve_team(a: dict, sel: str) -> dict:
+    teams = graph(a, "/me/joinedTeams")["value"]
+    exact = [t for t in teams if sel == t["id"]]
+    part = [t for t in teams if fold(sel) in fold(t.get("displayName", ""))]
+    hits = exact or part
+    if not hits:
+        die(f"team not found: {sel}")
+    if len(hits) > 1 and not exact:
+        for t in hits:
+            print(f"amb: {t['id']}  {t.get('displayName', '')}", file=sys.stderr)
+        die("match multiple teams, be specific")
+    return hits[0]
+
+
+def cmd_auth_import(args) -> None:
+    har_path = Path(args.har)
+    if not har_path.exists():
+        die(f"file not found: {har_path}")
+    har = json.loads(har_path.read_text())
+    a = load_auth() if AUTH_FILE.exists() else {}
+    a.setdefault("tokens", {})
+    now = time.time()
+    seen: dict[str, dict] = {}
+    rt_found = False
+    for e in har["log"]["entries"]:
+        r = e["request"]
+        for h in r.get("headers", []):
+            n = h["name"].lower()
+            if n not in ("authorization", "x-skypetoken"):
+                continue
+            m = re.search(r"eyJ[\w-]{20,}\.[\w-]{10,}", h["value"])
+            if not m:
+                continue
+            try:
+                c = jwt_claims(m.group(0))
+            except Exception:
+                continue
+            aud = c.get("aud") or ""
+            if not isinstance(aud, str) or not aud.startswith("http"):
+                aud = "skypetoken"
+            if aud.startswith("https://graph.microsoft.com"):
+                continue
+            prev = seen.get(aud)
+            if not prev or c.get("exp", 0) > prev.get("exp", 0):
+                seen[aud] = {"token": m.group(0), "exp": c.get("exp", 0), "scope": ""}
+        if "oauth2/v2.0/token" in r["url"] and r["method"] == "POST":
+            body = (r.get("postData") or {}).get("text", "")
+            mm = re.search(r"refresh_token=([\w.~-]+)", body)
+            if mm:
+                a["rt"] = mm.group(1)
+                rt_found = True
+        for h in r.get("headers", []):
+            v = h["value"]
+            if h["name"] == "x-ms-object-id" and v and not a.get("oid"):
+                a["oid"] = v
+            elif h["name"] == "x-ms-partition" and v:
+                a.setdefault("xms", {})["partition"] = v
+            elif h["name"] == "x-ms-region" and v:
+                a.setdefault("xms", {})["region"] = v
+            elif h["name"] == "x-ms-session-id" and v:
+                a.setdefault("xms", {})["session_id"] = v
+    for aud, tk in seen.items():
+        if a["tokens"].get(aud, {}).get("exp", 0) < tk["exp"]:
+            a["tokens"][aud] = tk
+    save_auth(a)
+    print(f"rt={'yes' if rt_found else 'NO'}  oid={a.get('oid', '?')[:8]}..  tokens:")
+    for aud in sorted(a["tokens"]):
+        exp = a["tokens"][aud].get("exp", 0)
+        left = (exp - now) / 3600
+        print(f"  {'ALIVE  ' if exp > now else 'expired'} {left:+6.1f}h  {aud}")
+
+
+def cmd_teams(a: dict, args) -> None:
+    rows = graph(a, "/me/joinedTeams")["value"]
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    for t in rows:
+        print(f"{t['id']}  {t.get('displayName', '')}")
+
+
+def cmd_channels(a: dict, args) -> None:
+    t = resolve_team(a, args.team)
+    rows = graph(a, f"/teams/{t['id']}/channels")["value"]
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    for c in rows:
+        print(f"{c['id']}  {c.get('displayName', '')}")
+
+
+def strip_html(s: str) -> str:
+    s = re.sub(r"<br\s*/?>", "\n", s)
+    s = re.sub(r"</p>\s*", "\n", s)
+    s = re.sub(r"<[^>]+>", "", s)
+    for a, b in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"')):
+        s = s.replace(a, b)
+    return s.strip()
+
+
+def msg_sender(m: dict) -> str:
+    frm = m.get("from", "")
+    if isinstance(frm, dict):
+        u = frm.get("user") or {}
+        return u.get("displayName") or str(u.get("id", "?"))[:12]
+    if m.get("imdisplayname"):
+        return m["imdisplayname"]
+    return "[system]"
+
+
+def read_conversation(a: dict, thread_id: str, limit: int) -> list:
+    cid = urllib.parse.quote(thread_id, safe="")
+    meta = chatsvc(a, f"{TEAMS_BASE}/api/chatsvc/emea/v1/users/ME/conversations/{cid}?view=msnp24Equivalent")
+    url = meta.get("messages")
+    if not (isinstance(url, str) and url.startswith("http")):
+        return []
+    j = chatsvc(a, url)
+    msgs = [m for m in j.get("messages", []) if isinstance(m, dict)]
+    return msgs[-limit:] if limit and len(msgs) > limit else msgs
+
+
+def cmd_posts(a: dict, args) -> None:
+    t = resolve_team(a, args.team)
+    chans = graph(a, f"/teams/{t['id']}/channels")["value"]
+    chan = next((c for c in chans if args.channel.lower() in c.get("displayName", "").lower()), None)
+    if not chan:
+        die(f"channel not found: {args.channel}")
+    msgs = read_conversation(a, chan["id"], args.limit)
+    if args.json:
+        print(json.dumps(msgs, indent=1))
+        return
+    for m in msgs:
+        content = str(m.get("content", ""))
+        if content.startswith("<addmember") or content.startswith("<subscription"):
+            continue
+        who = msg_sender(m)
+        ts = str(m.get("originalarrivaltime", ""))[:16].replace("T", " ")
+        print(f"[{ts}] {who}: {strip_html(content)}")
+
+
+def cmd_files(a: dict, args) -> None:
+    t = resolve_team(a, args.team)
+    sid = graph(a, f"/groups/{t['id']}/sites/root")["id"]
+    drives = graph(a, f"/sites/{sid}/drives")["value"]
+    if args.get:
+        drv = next((d for d in drives if d["name"] == args.drive), drives[0])
+        meta = graph(a, f"/sites/{sid}/drives/{drv['id']}/root:/{urllib.parse.quote(args.get)}")
+        url = meta.get("@microsoft.graph.downloadUrl")
+        if not url:
+            die("not a downloadable file")
+        st, data = http(url)
+        if st != 200:
+            die(f"download failed: {st}")
+        out = Path(args.out) if args.out else Path(meta["name"])
+        out.write_bytes(data)
+        print(f"{out} ({len(data)} bytes)")
+        return
+    targets = [d for d in drives if d["name"] == args.drive] if args.drive else drives
+    rows = []
+    for d in targets:
+        path = args.path or ""
+        p = f"/root:/{urllib.parse.quote(path)}:/children" if path else "/root/children"
+        for it in graph(a, f"/sites/{sid}/drives/{d['id']}{p}")["value"]:
+            rows.append({"drive": d["name"], "type": "dir" if "folder" in it else "file",
+                         "name": it["name"], "size": it.get("size", 0),
+                         "modified": str(it.get("lastModifiedDateTime", ""))[:10]})
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    for r in rows:
+        size = r["size"] if r["type"] == "file" else ""
+        print(f"{r['drive'][:16]:16} {r['type']:4} {str(size):>9}  {r['modified']}  {r['name']}")
+
+
+def cmd_assignments(a: dict, args) -> None:
+    rows = graph(a, f"/education/me/assignments?$top={args.limit}&$orderby=dueDateTime%20desc")["value"]
+    if args.classes:
+        tmap = {t["id"]: t.get("displayName", "") for t in graph(a, "/me/joinedTeams")["value"]}
+        for x in rows:
+            x["_class"] = tmap.get(x.get("classId", ""), "")
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    for x in rows:
+        due = str(x.get("dueDateTime", ""))[:10] or "----------"
+        cls = f"  [{x.get('_class', '')[:30]}]" if args.classes else ""
+        print(f"{due}  [{x.get('status', '?'):8}]  {x.get('displayName', '')[:60]}{cls}")
+
+
+def cmd_calendar(a: dict, args) -> None:
+    now = datetime.now(timezone.utc)
+    fmt = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+    q = (f"/me/calendarview?startDateTime={fmt(now - timedelta(days=args.past))}"
+         f"&endDateTime={fmt(now + timedelta(days=args.days))}"
+         f"&$top={args.limit}&$orderby=start/dateTime")
+    rows = graph(a, q)["value"]
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return
+    for e in rows:
+        s = e["start"]["dateTime"][:16].replace("T", " ")
+        en = e["end"]["dateTime"][11:16]
+        loc = (e.get("location") or {}).get("displayName", "")
+        extra = f"  @{loc}" if loc else ""
+        print(f"{s} - {en}  {e.get('subject', '')[:62]}{extra}")
+
+
+def add_common(sp, fn) -> None:
+    sp.add_argument("--json", action="store_true", help="json output")
+    sp.set_defaults(fn=fn)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="teams", description="MS Teams CLI (internal API + Graph)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    auth_p = sub.add_parser("auth", help="auth operations")
+    auth_sub = auth_p.add_subparsers(dest="auth_cmd", required=True)
+    imp = auth_sub.add_parser("import", help="import tokens from a devtools HAR export")
+    imp.add_argument("har")
+    imp.set_defaults(fn=cmd_auth_import, json=False)
+
+    sp = sub.add_parser("teams", help="list class teams")
+    add_common(sp, cmd_teams)
+
+    sp = sub.add_parser("channels", help="list channels of a team")
+    sp.add_argument("team")
+    add_common(sp, cmd_channels)
+
+    sp = sub.add_parser("posts", help="read channel posts")
+    sp.add_argument("team")
+    sp.add_argument("channel", nargs="?", default="General")
+    sp.add_argument("--limit", type=int, default=30)
+    add_common(sp, cmd_posts)
+
+    sp = sub.add_parser("files", help="list/download team files")
+    sp.add_argument("team")
+    sp.add_argument("path", nargs="?", default="", help="subpath inside drive")
+    sp.add_argument("-d", "--drive", default=None)
+    sp.add_argument("-g", "--get", dest="get", default=None, help="file path to download")
+    sp.add_argument("-o", "--out", default=None)
+    add_common(sp, cmd_files)
+
+    sp = sub.add_parser("assignments", help="list assignments")
+    sp.add_argument("--limit", type=int, default=15)
+    sp.add_argument("--classes", action="store_true")
+    add_common(sp, cmd_assignments)
+
+    sp = sub.add_parser("calendar", help="calendar events")
+    sp.add_argument("--days", type=int, default=7)
+    sp.add_argument("--past", type=int, default=0)
+    sp.add_argument("--limit", type=int, default=30)
+    add_common(sp, cmd_calendar)
+
+    args = p.parse_args()
+    if args.cmd == "auth":
+        args.fn(args)
+        return
+    a = load_auth()
+    args.fn(a, args)
+
+
+if __name__ == "__main__":
+    main()
