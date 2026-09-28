@@ -25,11 +25,12 @@ AADSTS50076 fall back to the device code, which prints a code for
 https://login.microsoft.com/device. Tokens land in `~/.local/share/teams-cli/auth.json` — that
 file is a live credential for your account, keep it out of sync/backup.
 
-Graph and ic3 tokens are minted locally from the stored family refresh
-token (Microsoft Office client, with Teams desktop cross-redemption where a
-resource requires it — e.g. the education assignments API). Tokens renew
-themselves; no re-login until the refresh chain dies (tenant password
-change, admin revoke, or long inactivity).
+Graph tokens are minted locally from the stored refresh token via the
+Microsoft Office client. ic3 (posts) and the education assignments API
+tokens are minted through Teams desktop cross-client redemption. Every
+mint returns a fresh refresh token, so the chain renews itself - no
+re-login until the tenant password changes, an admin revokes, or long
+inactivity.
 
 `teams auth import <har>` is an alternative bootstrap from a devtools HAR
 export of teams.cloud.microsoft (useful when device-code is disabled by
