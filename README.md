@@ -17,10 +17,12 @@ Requirements: Python 3.12+ (stdlib only).
 
 ## Auth
 
-    teams auth login
+    teams auth password            # username + password, zero UI
+    teams auth login               # device code, ~15s browser approval
 
-Prints a code, approve it at https://login.microsoft.com/device with your
-school account. Tokens land in `~/.local/share/teams-cli/auth.json` — that
+Password login (ROPC) works if the tenant does not force MFA on it; on
+AADSTS50076 fall back to the device code, which prints a code for
+https://login.microsoft.com/device. Tokens land in `~/.local/share/teams-cli/auth.json` — that
 file is a live credential for your account, keep it out of sync/backup.
 
 Graph and ic3 tokens are minted locally from the stored family refresh
