@@ -1,12 +1,12 @@
 # teams
 
-CLI for Microsoft Teams (education tenant) over the internal web-client API and
-Microsoft Graph. No app registration, no admin consent, no GUI.
+CLI for Microsoft Teams (education tenant) over the internal web-client APIs
+and Microsoft Graph. No app registration, no admin consent. Interactive
+surface is a one-time device-code approval; everything after that is pure
+HTTP with silently rotating refresh tokens.
 
-Reads class teams, channel posts, files (including Class Materials), assignments
-and calendar. Token auth is bootstrapped from a devtools HAR export of
-teams.cloud.microsoft and then sustains itself through MSAL family refresh
-token rotation — the same mechanism the Teams web client uses.
+Reads class teams, channel posts, files (including Class Materials),
+assignments and calendar.
 
 ## Install
 
@@ -17,18 +17,23 @@ Requirements: Python 3.12+ (stdlib only).
 
 ## Auth
 
-    teams auth import ~/Downloads/teams.cloud.microsoft_Archive\ \[*\].har
+    teams auth login
 
-Export a HAR from browser devtools while logged into teams.cloud.microsoft
-(Network tab, right click -> Save all as HAR). The import stores tokens, the
-x-ms request headers and a family refresh token in
-`~/.local/share/teams-cli/auth.json`. That file is a live credential for your
-account — keep it out of backups/sync.
+Prints a code, approve it at https://login.microsoft.com/device with your
+school account. Tokens land in `~/.local/share/teams-cli/auth.json` — that
+file is a live credential for your account, keep it out of sync/backup.
 
-All commands except `auth import` run on tokens minted locally from the
-refresh token (Graph + ic3 audiences), so they keep working without re-import.
-If minting starts failing with `invalid_grant`, export a fresh HAR and
-re-import.
+Graph and ic3 tokens are minted locally from the stored family refresh
+token (Microsoft Office client, with Teams desktop cross-redemption where a
+resource requires it — e.g. the education assignments API). Tokens renew
+themselves; no re-login until the refresh chain dies (tenant password
+change, admin revoke, or long inactivity).
+
+`teams auth import <har>` is an alternative bootstrap from a devtools HAR
+export of teams.cloud.microsoft (useful when device-code is disabled by
+Conditional Access).
+
+`teams auth status` shows what is alive.
 
 ## Usage
 
@@ -38,20 +43,34 @@ re-import.
     teams files <team> [-d DRIVE] [subpath]       # list files
     teams files <team> -d "Class Materials" \
         -g "First Midterm/xxx.pdf" -o out.pdf     # download a file
-    teams assignments [--limit N] [--classes]     # education assignments
+    teams assignments [--limit N] [--classes]     # assignments (* = turned in)
     teams calendar [--days N] [--past N]          # calendar events
 
 Every command accepts `--json` for machine-readable output.
 Team/channel selection is a case-insensitive substring match, diacritics
 folded (`podrska` matches `podrška`).
 
+## How it works
+
+- Teams list/channels/files/calendar: Microsoft Graph, delegated, minted
+  from the refresh token.
+- Channel posts: internal chatsvc (`teams.cloud.microsoft/api/chatsvc`)
+  with ic3-audience tokens.
+- Assignments: internal education API
+  (`assignments.edu.cloud.microsoft/api/v1.0/edu`), audience
+  `8f348934-64be-4bb2-bc16-c54c96789f43`, minted via Teams desktop client
+  cross-redemption.
+- Device-code bootstrap uses the first-party Microsoft Office client
+  `d3590ed6-52b3-4102-aeff-aad2292ab01c`; no app registration or admin
+  approval is involved anywhere.
+
 ## Notes
 
-- Messaging is read-only; sending goes through the same chatsvc endpoints and
-  can be added.
+- Messaging is read-only; sending goes through the same chatsvc endpoints
+  and can be added.
 - Direct-message chat lists ride the trouter websocket, not REST — not
   implemented.
-- Endpoints are undocumented and can change; the auth mint targets the
-  `08e18876` Office SPA client with `Origin: https://teams.cloud.microsoft`
-  and `redirect_uri=brk-multihub://contoso.sharepoint.com`.
+- Graph education permissions are admin-blocked in locked tenants; the
+  internal EDU API sidesteps that.
+- Endpoints are undocumented and can change.
 - Built and tested against a Contoso University student tenant.
