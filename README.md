@@ -13,7 +13,8 @@ assignments and calendar.
     git clone <repo> ~/teams-cli
     ln -sf ~/teams-cli/teams ~/.local/bin/teams
 
-Requirements: Python 3.12+ (stdlib only).
+Requirements: Python 3.12+ (stdlib only). The tenant ID is hardcoded for
+my university — change `TENANT` at the top of the script to yours.
 
 ## Auth
 
@@ -28,7 +29,7 @@ file is a live credential for your account, keep it out of sync/backup.
 Graph tokens are minted locally from the stored refresh token via the
 Microsoft Office client. ic3 (posts) and the education assignments API
 tokens are minted through Teams desktop cross-client redemption. Every
-mint returns a fresh refresh token, so the chain renews itself - no
+mint returns a fresh refresh token, so the chain renews itself — no
 re-login until the tenant password changes, an admin revokes, or long
 inactivity.
 
