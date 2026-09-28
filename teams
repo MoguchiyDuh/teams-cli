@@ -21,6 +21,14 @@ AUTH_FILE = STATE_DIR / "auth.json"
 TENANT = "6803bd81-0152-4226-8452-fa21ab46b15f"
 MINT_CLIENT = "08e18876-6177-487e-b8b5-cf950c1e598c"
 BRK_CLIENT = "5e3ce6c0-2b1f-4285-8d4b-75ee78787346"
+LOGIN_CLIENT = "d3590ed6-52b3-4102-aeff-aad2292ab01c"
+ALT_CLIENT = "1fec8e78-bce4-4aaf-ab1b-5451cc387264"
+SCOPE_GRAPH = "https://graph.microsoft.com/.default offline_access"
+SCOPE_IC3 = "https://ic3.teams.office.com/.default offline_access"
+SCOPE_SPO = "https://singimail.sharepoint.com/.default offline_access"
+SCOPE_EDU = "8f348934-64be-4bb2-bc16-c54c96789f43/.default offline_access"
+EDU_BASE = "https://assignments.edu.cloud.microsoft/api/v1.0/edu"
+LOGIN_SCOPE = f"{SCOPE_GRAPH} openid profile"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:156.0) Gecko/20100101 Firefox/156.0"
 TEAMS_BASE = "https://teams.cloud.microsoft"
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
@@ -53,12 +61,18 @@ def http(url: str, headers: dict | None = None, data=None, method: str = "GET") 
     h = {"User-Agent": UA}
     if headers:
         h.update(headers)
-    req = urllib.request.Request(url, headers=h, data=data, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=90, context=CTX) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
+    last: Exception | None = None
+    for attempt in range(4):
+        req = urllib.request.Request(url, headers=h, data=data, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=90, context=CTX) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+        except (urllib.error.URLError, ssl.SSLError, ConnectionError, TimeoutError) as e:
+            last = e
+            time.sleep(2 * (attempt + 1))
+    die(f"network error after retries: {last}")
 
 
 def get_json(url: str, headers: dict | None = None) -> dict:
@@ -76,30 +90,37 @@ def get_json(url: str, headers: dict | None = None) -> dict:
 def mint(a: dict, scope: str) -> dict:
     rt = a.get("rt")
     if not rt:
-        die("no refresh token — export a fresh HAR from devtools and run: teams auth import <har>")
-    body = urllib.parse.urlencode({
-        "client_id": MINT_CLIENT,
-        "redirect_uri": "brk-multihub://singimail.sharepoint.com",
-        "grant_type": "refresh_token",
-        "scope": scope,
-        "refresh_token": rt,
-        "client_info": "1",
-        "brk_client_id": BRK_CLIENT,
-        "x-client-SKU": "msal.js.browser",
-        "x-client-VER": "5.6.3",
-    }).encode()
-    url = (f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
-           f"?client_id={MINT_CLIENT}&brk_client_id={BRK_CLIENT}"
-           f"&brk_redirect_uri=https%3A%2F%2Fteams.cloud.microsoft%2Fv2%2Fauthv2")
-    st, resp = http(url, {
-        "Origin": "https://teams.cloud.microsoft",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }, body, "POST")
-    j = json.loads(resp)
-    if "access_token" not in j:
+        die("no refresh token — run: teams auth login  (or: teams auth import <har>)")
+    client = a.get("rt_client", LOGIN_CLIENT)
+    brokered = client == MINT_CLIENT
+    j = None
+    for cl in (client, ALT_CLIENT):
+        body = urllib.parse.urlencode({
+            "client_id": cl,
+            "grant_type": "refresh_token",
+            "scope": scope,
+            "refresh_token": rt,
+            "client_info": "1",
+            "x-client-SKU": "msal.js.browser",
+            "x-client-VER": "5.6.3",
+            **({"brk_client_id": BRK_CLIENT} if brokered else {}),
+        }).encode()
+        url = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if brokered:
+            url += (f"?client_id={cl}&brk_client_id={BRK_CLIENT}"
+                    f"&brk_redirect_uri=https%3A%2F%2Fteams.cloud.microsoft%2Fv2%2Fauthv2")
+            headers["Origin"] = "https://teams.cloud.microsoft"
+        st, resp = http(url, headers, body, "POST")
+        j = json.loads(resp)
+        if "access_token" in j:
+            a["rt"] = j.get("refresh_token", rt)
+            a["rt_client"] = cl
+            break
+        if j.get("error") not in ("invalid_grant",) or "700007" not in str(j.get("error_description", "")):
+            die(f"mint failed: {j.get('error')}: {str(j.get('error_description'))[:200]}")
+    else:
         die(f"mint failed: {j.get('error')}: {str(j.get('error_description'))[:200]}")
-    if j.get("refresh_token"):
-        a["rt"] = j["refresh_token"]
     claims = jwt_claims(j["access_token"])
     return {"token": j["access_token"], "exp": claims.get("exp", 0), "scope": scope}
 
@@ -120,12 +141,18 @@ def graph(a: dict, path: str) -> dict:
 
 
 def chatsvc(a: dict, url: str) -> dict:
-    t = token(a, "ic3", "https://ic3.teams.office.com/.default offline_access")
+    t = token(a, "ic3", SCOPE_IC3)
+    x = a.get("xms", {})
     headers = {
         "Authorization": f"Bearer {t}",
         "Accept": "application/json",
         "x-ms-client-type": "cdlworker",
         "x-ms-client-version": "1415/26081319321",
+        "x-ms-object-id": a.get("oid", ""),
+        "x-ms-partition": x.get("partition", "emea03"),
+        "x-ms-region": x.get("region", "emea"),
+        "x-ms-session-id": x.get("session_id", str(__import__("uuid").uuid4())),
+        "x-ms-request-id": str(__import__("uuid").uuid4()),
         "x-ms-user-type": "real-user",
         "Referer": "https://teams.cloud.microsoft/v2/worker/precompiled-web-worker",
     }
@@ -149,6 +176,85 @@ def resolve_team(a: dict, sel: str) -> dict:
             print(f"amb: {t['id']}  {t.get('displayName', '')}", file=sys.stderr)
         die("match multiple teams, be specific")
     return hits[0]
+
+
+def cmd_auth_login(args) -> None:
+    a = load_auth() if AUTH_FILE.exists() else {"tokens": {}}
+    body = urllib.parse.urlencode({
+        "client_id": LOGIN_CLIENT,
+        "scope": f"{LOGIN_SCOPE}",
+        "tenant": TENANT,
+    }).encode()
+    st, resp = http("https://login.microsoftonline.com/organizations/oauth2/v2.0/devicecode",
+                    {"Content-Type": "application/x-www-form-urlencoded"}, body, "POST")
+    dc = json.loads(resp)
+    if "device_code" not in dc:
+        die(f"device code flow unavailable: {dc.get('error')}: {str(dc.get('error_description'))[:200]}")
+    print(f"open: {dc['verification_uri']}")
+    print(f"code: {dc['user_code']}")
+    print("approve in browser (expires in {}s), waiting...".format(dc["expires_in"]), flush=True)
+    deadline = time.time() + dc["expires_in"]
+    interval = dc.get("interval", 5)
+    tok = None
+    origin = None
+    while time.time() < deadline:
+        time.sleep(interval)
+        pb = urllib.parse.urlencode({
+            "client_id": LOGIN_CLIENT,
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": dc["device_code"],
+            "tenant": TENANT,
+        }).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if origin:
+            headers["Origin"] = origin
+        st, resp = http(f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token",
+                        headers, pb, "POST")
+        j = json.loads(resp)
+        err = j.get("error")
+        if err in ("invalid_request", "invalid_client") and "90023" in str(j.get("error_codes", [])):
+            origin = "https://teams.cloud.microsoft" if origin is None else None
+            continue
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5
+            continue
+        if err:
+            die(f"login failed: {err}: {str(j.get('error_description'))[:200]}")
+        tok = j
+        break
+    if not tok:
+        die("device code expired")
+    if not tok.get("refresh_token"):
+        die("no refresh token in device code response")
+    a["rt"] = tok["refresh_token"]
+    a["rt_client"] = LOGIN_CLIENT
+    claims = jwt_claims(tok["access_token"])
+    a.setdefault("tokens", {})["graph"] = {
+        "token": tok["access_token"], "exp": claims.get("exp", 0), "scope": SCOPE_GRAPH,
+    }
+    save_auth(a)
+    print("graph: OK, minting ic3...")
+    a.setdefault("tokens", {})["ic3"] = mint(a, SCOPE_IC3)
+    me = get_json(f"{GRAPH_BASE}/me", {"Authorization": f"Bearer {a['tokens']['graph']['token']}"})
+    a["oid"] = me["id"]
+    a["user"] = me.get("userPrincipalName", "")
+    a.setdefault("xms", {})["session_id"] = __import__("uuid").uuid4().__str__()
+    save_auth(a)
+    print(f"ic3: OK — signed in as {a['user']}")
+
+
+def cmd_auth_status(args) -> None:
+    a = load_auth()
+    now = time.time()
+    print(f"oid: {a.get('oid', '?')}")
+    print(f"rt: {'present' if a.get('rt') else 'MISSING'}")
+    for name in sorted(a.get("tokens", {})):
+        exp = a["tokens"][name].get("exp", 0)
+        left = (exp - now) / 3600
+        state = "ALIVE  " if exp > now else "expired"
+        print(f"  {state} {left:+6.1f}h  {name}")
 
 
 def cmd_auth_import(args) -> None:
@@ -187,6 +293,7 @@ def cmd_auth_import(args) -> None:
             mm = re.search(r"refresh_token=([\w.~-]+)", body)
             if mm:
                 a["rt"] = mm.group(1)
+                a["rt_client"] = MINT_CLIENT
                 rt_found = True
         for h in r.get("headers", []):
             v = h["value"]
@@ -312,18 +419,24 @@ def cmd_files(a: dict, args) -> None:
 
 
 def cmd_assignments(a: dict, args) -> None:
-    rows = graph(a, f"/education/me/assignments?$top={args.limit}&$orderby=dueDateTime%20desc")["value"]
+    t = token(a, "edu", SCOPE_EDU)
+    qs = urllib.parse.urlencode({"$top": str(args.limit), "$orderby": "dueDateTime desc"})
+    rows = get_json(f"{EDU_BASE}/me/work?{qs}",
+                    {"Authorization": f"Bearer {t}", "Accept": "application/json"})["value"]
     if args.classes:
-        tmap = {t["id"]: t.get("displayName", "") for t in graph(a, "/me/joinedTeams")["value"]}
+        cls_rows = get_json(f"{EDU_BASE}/me/classes",
+                            {"Authorization": f"Bearer {t}", "Accept": "application/json"}).get("value", [])
+        tmap = {c["id"]: c.get("displayName", "") for c in cls_rows}
         for x in rows:
-            x["_class"] = tmap.get(x.get("classId", ""), "")
+            x["_class"] = tmap.get(x.get("classId", ""), x.get("classId", "")[:8])
     if args.json:
         print(json.dumps(rows, indent=1))
         return
     for x in rows:
         due = str(x.get("dueDateTime", ""))[:10] or "----------"
         cls = f"  [{x.get('_class', '')[:30]}]" if args.classes else ""
-        print(f"{due}  [{x.get('status', '?'):8}]  {x.get('displayName', '')[:60]}{cls}")
+        mark = "*" if x.get("isCompleted") else " "
+        print(f"{due}  {mark}[{x.get('status', '?'):8}]  {x.get('displayName', '')[:60]}{cls}")
 
 
 def cmd_calendar(a: dict, args) -> None:
@@ -355,6 +468,10 @@ def main() -> None:
 
     auth_p = sub.add_parser("auth", help="auth operations")
     auth_sub = auth_p.add_subparsers(dest="auth_cmd", required=True)
+    login = auth_sub.add_parser("login", help="interactive device-code login (one time)")
+    login.set_defaults(fn=cmd_auth_login)
+    stat = auth_sub.add_parser("status", help="show token state")
+    stat.set_defaults(fn=cmd_auth_status)
     imp = auth_sub.add_parser("import", help="import tokens from a devtools HAR export")
     imp.add_argument("har")
     imp.set_defaults(fn=cmd_auth_import, json=False)
