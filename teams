@@ -147,9 +147,12 @@ def token(a: dict, name: str, scope: str) -> str:
     return fresh["token"]
 
 
-def graph(a: dict, path: str) -> dict:
+def graph(a: dict, path: str, headers: dict | None = None) -> dict:
     t = token(a, "graph", SCOPE_GRAPH)
-    return get_json(f"{GRAPH_BASE}{path}", {"Authorization": f"Bearer {t}"})
+    h = {"Authorization": f"Bearer {t}"}
+    if headers:
+        h.update(headers)
+    return get_json(f"{GRAPH_BASE}{path}", h)
 
 
 def outlook(a: dict, path: str) -> dict:
@@ -591,13 +594,18 @@ def cmd_calendar(a: dict, args) -> None:
     q = (f"/me/calendarview?startDateTime={fmt(now - timedelta(days=args.past))}"
          f"&endDateTime={fmt(now + timedelta(days=args.days))}"
          f"&$top={args.limit}&$orderby=start/dateTime")
-    rows = graph(a, q)["value"]
+    rows = graph(a, q, {"Prefer": 'outlook.timezone="UTC"'})["value"]
     if args.json:
         print(json.dumps(rows, indent=1))
         return
+    def local(edge: dict) -> datetime:
+        dt = datetime.fromisoformat(edge["dateTime"][:19])
+        if edge.get("timeZone", "UTC") in ("UTC", ""):
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone()
     for e in rows:
-        s = e["start"]["dateTime"][:16].replace("T", " ")
-        en = e["end"]["dateTime"][11:16]
+        s = local(e["start"]).strftime("%Y-%m-%d %H:%M")
+        en = local(e["end"]).strftime("%H:%M")
         loc = (e.get("location") or {}).get("displayName", "")
         extra = f"  @{loc}" if loc else ""
         print(f"{s} - {en}  {e.get('subject', '')[:62]}{extra}")
