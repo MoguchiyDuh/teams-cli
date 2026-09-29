@@ -617,6 +617,9 @@ def add_common(sp, fn) -> None:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="teams", description="MS Teams CLI (internal APIs + Graph)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
