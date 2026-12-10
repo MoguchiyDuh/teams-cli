@@ -5,7 +5,9 @@
 # ///
 import argparse
 import base64
+import fcntl
 import getpass
+import os
 import json
 import re
 import ssl
@@ -22,6 +24,7 @@ from pathlib import Path
 
 STATE_DIR = Path.home() / ".local/share/teams-cli"
 AUTH_FILE = STATE_DIR / "auth.json"
+LOCK_FILE = STATE_DIR / "lock"
 
 TENANT = "6803bd81-0152-4226-8452-fa21ab46b15f"
 LOGIN_CLIENT = "d3590ed6-52b3-4102-aeff-aad2292ab01c"
@@ -42,20 +45,52 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:156.0) Gecko/20100101 Fir
 CTX = ssl.create_default_context()
 
 
+class CliError(Exception):
+    pass
+
+
+class AuthError(CliError):
+    pass
+
+
 def load_auth() -> dict:
     if not AUTH_FILE.exists():
-        die("no auth state — run: teams auth login")
+        raise AuthError("no auth state — run: teams auth login")
     return json.loads(AUTH_FILE.read_text())
 
 
+def write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def save_auth(a: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    AUTH_FILE.write_text(json.dumps(a, indent=1))
+    write_private(AUTH_FILE, json.dumps(a, indent=1))
 
 
-def die(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
-    sys.exit(1)
+def acquire_lock():
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    f = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waiting for another teams process...", file=sys.stderr, flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def die(msg: str):
+    raise CliError(msg)
 
 
 def jwt_claims(token: str) -> dict:
@@ -112,12 +147,25 @@ def redeem(a: dict, client: str, scope: str, brokered: bool) -> dict:
                 f"&brk_redirect_uri=https%3A%2F%2Fteams.cloud.microsoft%2Fv2%2Fauthv2")
         headers["Origin"] = "https://teams.cloud.microsoft"
     st, resp = http(url, headers, body, "POST")
-    return json.loads(resp)
+    try:
+        return json.loads(resp)
+    except json.JSONDecodeError:
+        die(f"token endpoint returned non-json ({st})")
+
+
+AUTH_DEAD = {"invalid_grant", "interaction_required", "invalid_client", "unauthorized_client"}
+
+
+def mint_error(j: dict):
+    msg = f"mint failed: {j.get('error')}: {str(j.get('error_description'))[:200]}"
+    if j.get("error") in AUTH_DEAD:
+        raise AuthError(msg)
+    raise CliError(msg)
 
 
 def mint(a: dict, scope: str) -> dict:
     if not a.get("rt"):
-        die("no refresh token — run: teams auth login")
+        raise AuthError("no refresh token — run: teams auth login")
     client = a.get("rt_client", LOGIN_CLIENT)
     brokered = client == HAR_CLIENT
     chatsvc_like = "ic3.teams.office.com" in scope or "8f348934" in scope
@@ -130,9 +178,9 @@ def mint(a: dict, scope: str) -> dict:
             a["rt_client"] = cl
             break
         if "700007" not in str(j.get("error_description", "")):
-            die(f"mint failed: {j.get('error')}: {str(j.get('error_description'))[:200]}")
+            mint_error(j)
     else:
-        die(f"mint failed: {j.get('error')}: {str(j.get('error_description'))[:200]}")
+        mint_error(j)
     claims = jwt_claims(j["access_token"])
     return {"token": j["access_token"], "exp": claims.get("exp", 0), "scope": scope}
 
@@ -487,7 +535,7 @@ def cmd_assignments(a: dict, args) -> None:
     if args.classes:
         cls = get_json(f"{EDU_BASE}/me/classes", {"Authorization": f"Bearer {t}", "Accept": "application/json"})
         cls_rows = cls.get("value", cls if isinstance(cls, list) else [])
-        tmap = {c["id"]: c.get("displayName", "") for c in cls_rows}
+        tmap = {c["id"]: c.get("name") or c.get("displayName", "") for c in cls_rows}
         for x in rows:
             x["_class"] = tmap.get(x.get("classId", ""), x.get("classId", "")[:8]) or "left class"
     if args.json:
@@ -688,12 +736,36 @@ def main() -> None:
     sp.add_argument("--limit", type=int, default=30)
     add_common(sp, cmd_calendar)
 
+    sp = sub.add_parser("subjects", help="show/detect active subjects pinned for watch")
+    sp.add_argument("--detect", action="store_true", help="detect active subjects and write config")
+    sp.add_argument("--dry-run", action="store_true", help="with --detect: print, don't write")
+    sp.set_defaults(fn=lambda a, args: watch_mod().cmd_subjects(sys.modules[__name__], a, args))
+
+    sp = sub.add_parser("watch", help="poll once, push new events to Telegram")
+    sp.add_argument("--dry-run", action="store_true", help="print digest, don't send or save state")
+    sp.add_argument("--ping", action="store_true", help="send a test message and exit")
+    sp.set_defaults(fn=lambda args: watch_mod().cmd_watch(sys.modules[__name__], args))
+
     args = p.parse_args()
-    if args.cmd == "auth":
-        args.fn(args)
-        return
-    a = load_auth()
-    args.fn(a, args)
+    try:
+        with acquire_lock():
+            if args.cmd in ("auth", "watch"):
+                args.fn(args)
+                return
+            args.fn(load_auth(), args)
+    except CliError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def watch_mod():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import teams_watch
+    return teams_watch
 
 
 if __name__ == "__main__":

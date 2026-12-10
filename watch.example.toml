@@ -1,0 +1,42 @@
+# teams watch config — copy to ~/.config/teams-cli/watch.toml (install.sh does this).
+# Telegram secrets live in ~/.config/teams-cli/tracker.env, not here.
+
+# Timezone for display and quiet hours.
+tz = "Europe/Belgrade"
+
+[subjects]
+# Teams watched for posts + assignments. Written by `teams subjects --detect`;
+# edit freely (remove lines to mute, optional `short = "..."` for display).
+teams = [
+]
+
+[detect]
+# `teams subjects --detect`: candidate teams (regex on display name) and activity windows.
+include = "^EN - "
+calendar_days = 30
+assignment_days = 60
+post_days = 30
+
+[mail]
+# Only mail from these sender domains (and their subdomains) is forwarded.
+domains = ["singimail.rs", "singidunum.ac.rs"]
+folder = "inbox"
+limit = 25
+
+[calendar]
+past_days = 1
+days = 21
+
+[posts]
+# Messages fetched per channel per run (top-level posts only are reported).
+page_size = 50
+
+[quiet]
+# Non-urgent updates are held during this window and sent when it ends.
+# Deadline reminders bypass it. Set start = end to disable.
+start = "00:00"
+end = "08:00"
+
+[reminders]
+# Hours before due date for assignments not yet turned in.
+hours = [24, 2]

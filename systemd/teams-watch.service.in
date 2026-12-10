@@ -1,0 +1,13 @@
+[Unit]
+Description=teams-cli watch: push new Teams events to Telegram
+Documentation=file://@REPO@/README.md
+
+[Service]
+Type=oneshot
+ExecStart=@UV@ run --quiet --script @REPO@/teams watch
+EnvironmentFile=-%h/.config/teams-cli/tracker.env
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=5min
+UMask=0077
+NoNewPrivileges=true
+Nice=10

@@ -54,6 +54,55 @@ Every command accepts `--json` for machine-readable output.
 Team/channel selection is a case-insensitive substring match, diacritics
 folded (`podrska` matches `podrška`).
 
+## Watch → Telegram
+
+`teams watch` polls once (assignments, channel posts, calendar, mail),
+diffs against `~/.local/share/teams-cli/watch-state.json` and sends one
+digest per run to every chat in `TG_CHAT_IDS`. A systemd user timer runs
+it every 15 minutes.
+
+- Assignments and top-level posts: only pinned subjects. New + changed
+  (title/due/status, edited posts).
+- Calendar: all events, from 1 day back to 21 days ahead. New, rescheduled, room changes, cancellations.
+- Mail: new messages from `singimail.rs` / `singidunum.ac.rs` only.
+- Deadline reminders 24h and 2h before an unfinished assignment is due.
+- First sight of anything (first run, newly pinned subject) is a silent
+  baseline.
+- Quiet hours 00:00–08:00 hold the digest; reminders bypass them.
+- At-least-once delivery: events wait in an outbox until Telegram accepts
+  them.
+- Auth death: one Telegram alert, and the unit fails until it's fixed.
+
+Config: `~/.config/teams-cli/watch.toml` (see `watch.example.toml`).
+Secrets: `~/.config/teams-cli/tracker.env` (`TG_TOKEN`, `TG_CHAT_IDS`).
+
+    teams subjects --detect        # pin active subjects (joined + recent activity)
+    teams subjects                 # show pinned
+    teams watch --ping             # test Telegram
+    teams watch --dry-run          # print the digest, send/save nothing
+    teams watch                    # one real run (what the timer does)
+
+### Server setup
+
+    git clone <repo> ~/teams-cli && cd ~/teams-cli
+    ./install.sh                   # uv, python, ~/.local/bin/teams, units, linger
+    scp laptop:~/.local/share/teams-cli/auth.json ~/.local/share/teams-cli/  # or: teams auth login
+    chmod 600 ~/.local/share/teams-cli/auth.json
+    $EDITOR ~/.config/teams-cli/tracker.env
+    teams auth status && teams watch --ping
+    teams subjects --detect && $EDITOR ~/.config/teams-cli/watch.toml
+    ./install.sh                   # enables the timer once everything is in place
+    journalctl --user -u teams-watch -f
+
+`./install.sh --uninstall` removes the units and the `teams` link.
+Config and state stay in place.
+
+A copied `auth.json` shares the refresh-token chain with the laptop.
+If the server's IP gets challenged, run `teams auth login` there.
+
+All `teams` invocations take a file lock, so a manual run can't race the
+timer on `auth.json`.
+
 ## How it works
 
 - Teams list/channels/files/calendar: Microsoft Graph, delegated, minted
