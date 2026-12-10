@@ -1,80 +1,274 @@
-# teams
+# teams-cli
 
-CLI for Microsoft Teams (education tenant) over the internal web-client APIs
-and Microsoft Graph. No app registration, no admin consent. Interactive
-surface is a one-time device-code approval; everything after that is pure
-HTTP with silently rotating refresh tokens.
+[![CI](https://github.com/MoguchiyDuh/teams-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/MoguchiyDuh/teams-cli/actions/workflows/ci.yml)
+![status](https://img.shields.io/badge/status-WIP-yellow)
 
-Reads class teams, channel posts, files (including Class Materials),
-assignments and calendar.
+Terminal client and async Python library for Microsoft Teams and Outlook. It
+talks to the same first-party services the Teams and Outlook clients use
+(Graph, ChatSvc, CSA, Substrate, the education API), so it needs no app
+registration, admin consent, browser session, or installed Teams app.
+
+> **Status:** work in progress. The Python CLI and library are usable today.
+> Read paths are verified against a live tenant; write paths are
+> fixture-verified only. The native live-meeting client is not shipped yet.
+
+## Features
+
+- **Teams** — teams, channels, channel posts and thread replies, chats,
+  messages, activity feed, search, people lookup, unread state.
+- **Messaging writes** — direct messages, channel posts and replies, edits,
+  soft deletes, reactions, mark-read.
+- **Files** — personal and team drives, listing, recursion, search, metadata,
+  downloads, resumable uploads, mkdir, rename, move, copy, delete, recent and
+  shared files, Class Materials.
+- **Assignments** — classes, assignments, submissions, turn-in, undo turn-in,
+  rubric and feedback, attach and remove working resources.
+- **Mail** — nested folders, listing, reading, search, conversations,
+  attachments, attachment download, send, draft, reply, reply-all, forward,
+  mark, move, archive, delete.
+- **Calendar** — calendars, events, attendees, recurrence, join links, create,
+  update, delete, accept, tentative, decline.
+- **Meetings** — meeting discovery, meeting chat, transcripts, recordings,
+  recording download, call history.
+- **Output** — every command accepts `--json`; selectors accept exact IDs or
+  folded human-readable substrings.
+- **Auth** — terminal password login with TOTP or Microsoft Authenticator
+  number matching. Only a rotating refresh token is stored.
+
+## Requirements
+
+- Python 3.13 or newer (managed automatically by `uv`)
+- [`uv`](https://docs.astral.sh/uv/)
+- `git` (for installing from the repository)
 
 ## Install
 
-    git clone <repo> ~/teams-cli
-    ln -sf ~/teams-cli/teams ~/.local/bin/teams
+```sh
+uv tool install git+https://github.com/MoguchiyDuh/teams-cli
+teams --version
+```
 
-Requirements: Python 3.12+ (stdlib only). The tenant ID is hardcoded for
-my university — change `TENANT` at the top of the script to yours.
+This installs the `teams` command into `~/.local/bin`. To update later:
 
-## Auth
+```sh
+uv tool install --force git+https://github.com/MoguchiyDuh/teams-cli
+```
 
-    teams auth password            # username + password, zero UI
-    teams auth login               # device code, ~15s browser approval
+Run without installing:
 
-Password login (ROPC) works if the tenant does not force MFA on it; on
-AADSTS50076 fall back to the device code, which prints a code for
-https://login.microsoft.com/device. Tokens land in `~/.local/share/teams-cli/auth.json` — that
-file is a live credential for your account, keep it out of sync/backup.
+```sh
+uvx --from git+https://github.com/MoguchiyDuh/teams-cli teams --help
+```
 
-Graph tokens are minted locally from the stored refresh token via the
-Microsoft Office client. ic3 (posts) and the education assignments API
-tokens are minted through Teams desktop cross-client redemption. Every
-mint returns a fresh refresh token, so the chain renews itself — no
-re-login until the tenant password changes, an admin revokes, or long
-inactivity.
+From a clone (editable):
 
-`teams auth import <har>` is an alternative bootstrap from a devtools HAR
-export of teams.cloud.microsoft (useful when device-code is disabled by
-Conditional Access).
+```sh
+git clone https://github.com/MoguchiyDuh/teams-cli
+cd teams-cli
+uv tool install --editable .
+```
 
-`teams auth status` shows what is alive.
+Uninstall with `uv tool uninstall teams-cli`.
+
+Installing the CLI does not require Rust or any system media libraries. The
+deferred native meeting client lives in `native/` and is not built or shipped
+by the Python package.
+
+## Sign in
+
+```sh
+teams auth login
+```
+
+You are prompted for your username and password. If the tenant requires MFA,
+the CLI handles either an authenticator code or a Microsoft Authenticator
+number-matching push in the terminal. No browser window is opened.
+
+The tenant is looked up automatically from the email domain. Override it with
+`--tenant` (GUID or domain, useful for guest or shared mailboxes) or the
+`TEAMS_TENANT` environment variable:
+
+```sh
+teams auth login --tenant contoso.onmicrosoft.com
+TEAMS_TENANT=contoso.onmicrosoft.com teams auth login
+```
+
+State lives in `~/.local/share/teams-cli/auth.json` (mode `0600`) and contains
+the rotating refresh token, account metadata, and tenant ID. Access tokens,
+passwords, and MFA answers are never written to disk. Graph tokens are minted
+locally; ChatSvc, CSA, Substrate, and education tokens are minted through
+first-party cross-client redemption.
+
+```sh
+teams auth status
+```
 
 ## Usage
 
-    teams teams                                  # list class teams
-    teams channels <team>                        # channels of a team
-    teams posts <team> [channel] [--limit N]      # read channel posts
-    teams files <team> [-d DRIVE] [subpath]       # list files
-    teams files <team> -d "Class Materials" \
-        -g "First Midterm/xxx.pdf" -o out.pdf     # download a file
-    teams assignments [--limit N] [--classes]     # assignments (* = turned in)
-    teams calendar [--days N] [--past N]          # calendar events
+```sh
+teams teams                                  # joined (class) teams
+teams channels <team>                        # channels in a team
+teams posts <team> [channel] --limit 30      # channel posts
+teams chats --limit 20                       # recent chats
+teams messages <conversation> --limit 50     # chat or channel messages
+teams messages <conversation> --thread <id>  # thread replies
+teams dm <person> --body "..."               # direct message
+teams post <conversation> --body "..."       # channel post
+teams reply <conversation> <message> --body "..."
+teams react <conversation> <message> like
+teams mark-read <conversation>
+teams activity --limit 25                    # activity feed
+teams search "query"                         # Teams message search
+teams people "name"                          # people lookup
+teams unread
+```
 
-Every command accepts `--json` for machine-readable output.
-Team/channel selection is a case-insensitive substring match, diacritics
-folded (`podrska` matches `podrška`).
+Files and drives:
 
-## How it works
+```sh
+teams drives [team]                          # personal or team libraries
+teams files <team> [-d DRIVE] [subpath]
+teams files <team> --recursive --limit 1000
+teams files <team> --search "report"         # search a library
+teams download <path> --team <team> -o out.pdf
+teams upload ./local.pdf "Documents" --team <team>
+teams mkdir "Documents/New folder" --team <team>
+teams recent-files
+teams shared-files
+```
 
-- Teams list/channels/files/calendar: Microsoft Graph, delegated, minted
-  from the refresh token.
-- Channel posts: internal chatsvc (`teams.cloud.microsoft/api/chatsvc`)
-  with ic3-audience tokens.
-- Assignments: internal education API
-  (`assignments.edu.cloud.microsoft/api/v1.0/edu`), audience
-  `8f348934-64be-4bb2-bc16-c54c96789f43`, minted via Teams desktop client
-  cross-redemption.
-- Device-code bootstrap uses the first-party Microsoft Office client
-  `d3590ed6-52b3-4102-aeff-aad2292ab01c`; no app registration or admin
-  approval is involved anywhere.
+Assignments:
+
+```sh
+teams assignments [--classes]
+teams assignment <id|name>
+teams submission <id|name>
+teams turn-in <id|name>
+teams attach-work <id|name> ./answer.pdf
+```
+
+Mail:
+
+```sh
+teams folders
+teams mail [--folder inbox] [--unread] --limit 20
+teams read 3 --headers
+teams mail-search "invoice" --folder inbox
+teams mail-thread <message>
+teams mail-attachments <message>
+teams mail-download <message> <attachment> -o invoice.pdf
+teams send someone@example.com -s "Subject" --body "Text" --attach ./file.pdf
+teams draft someone@example.com -s "Subject" --body "Text"
+teams reply-mail <message> --body "Text"
+teams forward-mail <message> someone@example.com --body "Text"
+teams mark-mail <message> read
+teams move-mail <message> archive
+teams archive-mail <message>
+```
+
+Calendar and meetings:
+
+```sh
+teams calendars
+teams calendar --days 14 --past 1 --detail
+teams event <id|subject>
+teams create-event --subject "Sync" --start 2026-12-11T10:00 \
+    --end 2026-12-11T11:00 --attendee a@example.com --online
+teams respond-event <event> accept
+teams meetings --days 14
+teams meeting <event|thread|subject>
+teams meeting-chat <meeting>
+teams transcript <meeting>
+teams recordings <meeting>
+teams recording-download <meeting> <recording> -o talk.mp4
+teams calls
+teams call <id|subject|participant>
+```
+
+Message and event bodies can also be piped on stdin. Calendar reads request
+UTC from Graph and render in the local timezone; `--json` keeps the service
+timestamps.
+
+### Selectors and output
+
+Conversation, team, channel, calendar, event, file, folder, assignment, mail,
+attachment, meeting, and call selectors accept an exact ID first, then a
+case-insensitive, diacritics-folded exact or substring match. Ambiguous
+matches fail and print candidate IDs instead of guessing.
+
+All commands except `auth` accept `--json` for machine-readable output. Read
+commands preserve the service field names where practical.
+
+## Configuration
+
+| Variable | Purpose |
+| --- | --- |
+| `TEAMS_TENANT` | Tenant GUID or domain used for login and token minting |
+| `XDG_DATA_HOME` | Overrides the base for `teams-cli/auth.json` |
+
+There is no config file. Authentication state is the only persisted data.
+
+## Library
+
+```python
+import asyncio
+
+from teams_cli import TeamsClient
+
+
+async def main() -> None:
+    async with TeamsClient() as client:
+        for conversation in await client.conversations(limit=5):
+            print(conversation.get("topic") or conversation.get("id"))
+        for event in await client.events(days=7):
+            print(event.get("start"), event.get("subject"))
+
+
+asyncio.run(main())
+```
+
+`TeamsClient` exposes `graph`, `graph_all`, `conversations`, `messages`,
+`calendars`, `events`, `event`, `meetings`, `meeting`, `transcript`,
+`recordings`, `calls`, `call`, `drive`, and `item`. Pass an existing `auth`
+dict or a custom `Transport` to the constructor if you manage them yourself.
+
+## Verification status
+
+| Surface | Verification |
+| --- | --- |
+| Teams, chats, messages, activity, search, people, unread | Live tenant |
+| Files, drives, recent/shared, metadata, download | Live tenant |
+| Mail folders, list, read, search, threads, attachments | Live tenant |
+| Calendars, events, meetings, chats, transcripts, recordings, calls | Live tenant |
+| Assignments, submissions, classes | Live tenant |
+| All writes (messages, storage, mail, calendar, assignments) | Local fixtures only |
+| Native live join / GUI | Deferred, not shipped |
+
+Writes are implemented from documented service behavior and fixture payloads.
+They are not exercised against a live tenant, so use them deliberately.
+
+## Development
+
+```sh
+uv sync --locked
+uv run pytest
+uv run ruff check src tests
+uv run python -m compileall -q src
+uv build
+```
+
+The test suite uses `httpx.MockTransport`; it never authenticates or calls a
+live service. CI installs the pinned Python version, runs the tests and lint,
+builds the wheel and sdist, installs the wheel with `uv tool install`, checks
+`--version`/`--help` (including a C-locale UTF-8 check), and verifies that the
+deferred `join` command is absent. The native client is excluded from CI until
+the GUI work lands.
 
 ## Notes
 
-- Messaging is read-only; sending goes through the same chatsvc endpoints
-  and can be added.
-- Direct-message chat lists ride the trouter websocket, not REST — not
-  implemented.
-- Graph education permissions are admin-blocked in locked tenants; the
-  internal EDU API sidesteps that.
-- Endpoints are undocumented and can change.
-- Built and tested against a Contoso University student tenant.
+- The internal endpoints are undocumented and can change without notice.
+- This project is not affiliated with or endorsed by Microsoft.
+- Vendored third-party code keeps its original license: `src/teams_cli/vendor/entrance/LICENSE`
+  (MIT) and `native/LICENSE` (MIT with the Microsoft exclusion).
+- The native meeting client is experimental work in progress and is not part
+  of the installable package.
