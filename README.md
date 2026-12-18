@@ -185,6 +185,76 @@ teams calls
 teams call <id|subject|participant>
 ```
 
+### Daily digest (`teams watch`)
+
+`teams watch` checks your current subjects and Outlook inbox once a day. It
+sends a Telegram report only when something changed. It tracks:
+
+- **Channel posts and replies.** New, edited (old and new text) and deleted
+  posts. Posts are re-checked for edits over the last `post_window_days`.
+- **Assignments.** New, changed (title, due date, instructions, resources,
+  points) and removed.
+- **Grades and feedback.** Returned submissions with points and feedback.
+- **Grade PDFs.** PDFs attached to new posts or emails are read locally. Only
+  the header and the rows that contain your `student_id` are kept, so
+  classmates' rows never reach the LLM or Telegram.
+- **Meetings.** New, rescheduled and cancelled meetings in the next
+  `meeting_days`. A meeting is linked to a subject when it was scheduled in one
+  of the subject's channels or when its title contains the subject name.
+- **Mail.** New messages in the configured folders, minus `exclude_senders`.
+
+The changes are summarized with `opencode run --model <llm.model>`. This runs
+in an empty temp directory, using a generated agent that has every permission
+denied. If opencode fails, or no model is set, a plain report is sent instead.
+
+```sh
+uv tool install 'teams-cli[watch] @ git+https://github.com/MoguchiyDuh/teams-cli'
+teams watch init            # writes ~/.config/teams-cli/watch.toml (mode 600)
+$EDITOR ~/.config/teams-cli/watch.toml
+teams watch check           # resolves subjects, channels and mail folders
+teams watch test-telegram
+teams watch init            # records a silent baseline
+teams watch run --dry-run   # prints the report; sends nothing, saves nothing
+teams watch run             # sends the digest if anything changed
+teams watch status
+```
+
+The main settings in `watch.toml`:
+
+```toml
+student_id = "20231234"
+subjects = ["Linear Algebra", "Physics II", "Databases"]   # team names or unique parts
+
+[telegram]
+chat_id = "123456789"
+
+[llm]
+model = "anthropic/claude-haiku-4-5"
+```
+
+Create the bot with [@BotFather](https://t.me/BotFather). Send it a message,
+then read your `chat_id` from `https://api.telegram.org/bot<TOKEN>/getUpdates`.
+Pass the token in `TEAMS_WATCH_TG_TOKEN`, or set `telegram.token` in the
+config.
+
+To run the digest every day at 20:00 with a systemd user timer:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd/teams-watch.{service,timer} ~/.config/systemd/user/
+printf 'TEAMS_WATCH_TG_TOKEN=%s\n' '<token>' > ~/.config/teams-cli/watch.env
+chmod 600 ~/.config/teams-cli/watch.env
+systemctl --user daemon-reload
+systemctl --user enable --now teams-watch.timer
+journalctl --user -u teams-watch.service      # logs
+```
+
+State is saved in `~/.local/share/teams-cli/watch-state.json`, and only after
+the report has been sent. If a send fails, the same changes are reported on
+the next run. If one source fails, its previous state is kept and the error is
+added to the report. If everything fails (for example, the login expired), a
+warning is sent to Telegram.
+
 Message and event bodies can also be piped on stdin. Calendar reads request
 UTC from Graph and render in the local timezone; `--json` keeps the service
 timestamps.
@@ -205,8 +275,11 @@ commands preserve the service field names where practical.
 | --- | --- |
 | `TEAMS_TENANT` | Tenant GUID or domain used for login and token minting |
 | `XDG_DATA_HOME` | Overrides the base for `teams-cli/auth.json` |
+| `TEAMS_WATCH_CONFIG` | Path of the `teams watch` config (default `~/.config/teams-cli/watch.toml`) |
+| `TEAMS_WATCH_TG_TOKEN` | Telegram bot token for `teams watch` |
 
-There is no config file. Authentication state is the only persisted data.
+Apart from the optional `teams watch` config, there is no config file.
+Authentication state and the watch state are the only persisted data.
 
 ## Library
 

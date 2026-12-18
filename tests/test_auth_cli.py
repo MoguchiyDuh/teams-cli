@@ -28,7 +28,7 @@ EXPECTED_COMMANDS = {
     "recording-download", "recordings", "remove-work", "rename-file", "reply",
     "reply-all", "reply-mail", "respond-event", "search", "send", "shared-files",
     "submission", "teams", "transcript", "turn-in", "undo-turn-in", "unreact",
-    "unread", "update-event", "upload",
+    "unread", "update-event", "upload", "watch",
 }
 
 
@@ -261,6 +261,8 @@ def test_build_parser_all_subcommands() -> None:
     commands = subcommands(cli.build_parser())
     assert set(commands) == EXPECTED_COMMANDS
     assert set(subcommands(commands["auth"])) == {"login", "password", "status"}
+    assert set(subcommands(commands["watch"])) == {"init", "run", "check", "status",
+                                                   "test-telegram", "test-report"}
 
 
 def test_auth_subcommand_wiring() -> None:

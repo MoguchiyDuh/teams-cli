@@ -92,6 +92,14 @@ from .teams import (
     cmd_unreact,
     cmd_unread,
 )
+from .watch import (
+    cmd_watch_check,
+    cmd_watch_init,
+    cmd_watch_run,
+    cmd_watch_status,
+    cmd_watch_test_report,
+    cmd_watch_test_telegram,
+)
 
 
 def add_common(sp: argparse.ArgumentParser,
@@ -524,6 +532,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("selector")
     add_common(sp, cmd_call)
 
+    watch_p = sub.add_parser("watch", help="daily subject + mail digest to Telegram")
+    watch_sub = watch_p.add_subparsers(dest="watch_cmd", required=True)
+    sp = watch_sub.add_parser("init", help="write a config template, or record a silent baseline")
+    sp.set_defaults(fn=cmd_watch_init)
+    sp = watch_sub.add_parser("run", help="diff against the last run and send the digest")
+    sp.add_argument("--dry-run", action="store_true", help="print the report; do not send or save")
+    sp.add_argument("--no-llm", action="store_true", help="skip the opencode summary")
+    sp.add_argument("--print", action="store_true", help="also print the report")
+    sp.add_argument("--json", action="store_true", help="print the raw changes as json")
+    sp.set_defaults(fn=cmd_watch_run)
+    sp = watch_sub.add_parser("check", help="resolve configured subjects, channels and folders")
+    sp.set_defaults(fn=cmd_watch_check)
+    sp = watch_sub.add_parser("status", help="show config and saved state")
+    sp.set_defaults(fn=cmd_watch_status, no_auth=True)
+    sp = watch_sub.add_parser("test-telegram", help="send a test message")
+    sp.set_defaults(fn=cmd_watch_test_telegram, no_auth=True)
+    sp = watch_sub.add_parser("test-report", help="send a digest built from sample data")
+    sp.add_argument("--no-llm", action="store_true", help="skip the opencode summary")
+    sp.add_argument("--dry-run", action="store_true", help="print instead of sending")
+    sp.set_defaults(fn=cmd_watch_test_report, no_auth=True)
+
     return p
 
 
@@ -533,7 +562,7 @@ async def dispatch(argv: list[str] | None = None) -> None:
         if args.cmd == "auth":
             await args.fn(args)
             return
-        await args.fn(load_auth(), args)
+        await args.fn({} if getattr(args, "no_auth", False) else load_auth(), args)
     finally:
         await shutdown()
 
