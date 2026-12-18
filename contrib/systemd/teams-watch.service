@@ -1,0 +1,14 @@
+[Unit]
+Description=teams-cli daily subject and mail digest to Telegram
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# TEAMS_WATCH_TG_TOKEN=... (chmod 600). Optional when telegram.token is set in watch.toml.
+EnvironmentFile=-%h/.config/teams-cli/watch.env
+# uv tool installs `teams` into ~/.local/bin; opencode usually lives in ~/.opencode/bin.
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/teams watch run
+TimeoutStartSec=30min
+Nice=10

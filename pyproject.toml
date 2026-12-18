@@ -24,6 +24,11 @@ Homepage = "https://github.com/MoguchiyDuh/teams-cli"
 Repository = "https://github.com/MoguchiyDuh/teams-cli"
 Issues = "https://github.com/MoguchiyDuh/teams-cli/issues"
 
+[project.optional-dependencies]
+watch = [
+    "pdfplumber>=0.11.11",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
